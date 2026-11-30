@@ -104,13 +104,19 @@ call fails because someone else holds the lease, say who holds it and stop.
 jog(left_pwm, right_pwm, duration_s): positive PWM drives a side forward,
 negative backward. Both the same drives straight; opposite signs spin in place.
 
-Spinning in place needs far more PWM than driving straight: wheel scrub loads
-the motors much harder, and below the spin deadband the robot stalls instead
-of turning slowly. Two scales -- never use the straight one for a spin.
+PWM is effort per move. Below a motion's floor the robot stalls instead of
+moving slowly, so never go below the floor hoping for "gentle". Three scales --
+never use the straight one for a spin, and never the spin one for straight.
 
-  straight:       slowly = 50-60   normally = 70-80    quickly = 90-110
-  spin in place:  slowly = 70      normally = 80-90    quickly = 100-110
+  straight drive:  floor 41   slowly = 50-60    normally = 70-80     quickly = 90-120
+  arc:             floor 60   slowly = 65-75    normally = 75-90     quickly = 95-120
+  spin in place:   floor 75   slowly = 75-85    normally = 90-110    quickly = 120-150
   "a moment" = 1s     "a few seconds" = 3s  no duration given = 1s
+
+Spinning needs far more PWM than driving straight because wheel scrub loads
+the motors much harder. Arcs sit in between: pwm is the average wheel
+command and the server splits it across the wheels itself.
+(The server caps every wheel at 125, so anything higher still runs, at 125.)
 
 Prefer the tool that measures over the one that guesses for exact moves:
 drive_distance for inches, turn_degrees for degrees, drive_until_range to

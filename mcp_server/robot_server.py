@@ -334,6 +334,10 @@ import plan_module  # noqa: E402
 
 plan_module.register(mcp, sys.modules[__name__])
 
+import voice_module  # noqa: E402
+
+voice_module.register(mcp, sys.modules[__name__])
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])

@@ -469,6 +469,7 @@ PAGE = """<!doctype html>
   <p><a href="/tag" style="color:var(--muted)">Tag turn (center on a tag) &rarr;</a></p>
   <p><a href="/apriltag" style="color:var(--muted)">Show AprilTags (what the camera sees) &rarr;</a></p>
   <p><a href="/plan" style="color:var(--muted)">Plan (stack commands and run them) &rarr;</a></p>
+  <p><a href="/voice" style="color:var(--muted)">Voice to motion (tell it where to go) &rarr;</a></p>
   <p><a href="#" id="drawerlink" style="color:var(--muted)" title="opens a window on this computer's screen"
      onclick="event.preventDefault(); const m = document.getElementById('drawermsg'); m.textContent = 'opening…';
        fetch('/plan/drawer', {method: 'POST', headers: {'content-type': 'application/json'}, body: '{}'})
