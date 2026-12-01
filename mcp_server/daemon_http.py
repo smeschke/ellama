@@ -550,29 +550,27 @@ cannot release it. Full activity log: recordings/trace.jsonl.</small></p>
 <div class="cams">
 <div class="card camcard" data-cam="1">
   <div class="camhead">
-    <span class="banner">Arrow-end camera</span>
-    <input class="camaddr" placeholder="192.168.0.33:8080" autocomplete="off"
-           spellcheck="false" aria-label="Arrow-end camera MJPEG stream URL">
-    <button class="camconnect">Connect</button>
+    <span class="banner">Robot camera (annotated)</span>
+    <button class="camconnect">Show</button>
   </div>
   <small class="camstatus"></small>
   <div class="viewbox"><div class="camframe">
-    <img class="camimg" alt="arrow-end camera" hidden>
-    <div class="camempty">Mount a phone at the arrow end, enter its address (like 192.168.0.33:8080) and press Connect.</div>
+    <img class="camimg" alt="annotated robot camera" hidden>
+    <div class="camempty">On the phone open the camera URL below and tap Start camera, then press Show.</div>
   </div></div>
+  <small class="camphone"></small>
 </div>
 <div class="card camcard" data-cam="2">
   <div class="camhead">
-    <span class="banner">Tail-end camera</span>
-    <input class="camaddr" placeholder="192.168.0.34:8080" autocomplete="off"
-           spellcheck="false" aria-label="Tail-end camera MJPEG stream URL">
-    <button class="camconnect">Connect</button>
+    <span class="banner">Second camera</span>
+    <button class="camconnect">Show</button>
   </div>
   <small class="camstatus"></small>
   <div class="viewbox"><div class="camframe">
-    <img class="camimg" alt="tail-end camera" hidden>
-    <div class="camempty">Mount a phone at the tail end, enter its address (like 192.168.0.34:8080) and press Connect.</div>
+    <img class="camimg" alt="second camera" hidden>
+    <div class="camempty">On a second phone open the camera-2 URL below and tap Start camera, then press Show.</div>
   </div></div>
+  <small class="camphone"></small>
 </div>
 </div>
 </div>
@@ -1040,125 +1038,83 @@ document.querySelectorAll('#drivebtns button').forEach(b => {
     try { localStorage.setItem(key, e.target.value); } catch (err) {}
   });
 });
-/* Cameras: each slot shows one MJPEG stream, straight from the camera to this browser
-   (the daemon never sees the video). Accepts a full URL, "192.168.0.33:8080" or
-   "192 168 0 33 8080". A URL with a path is used exactly as given. Without a path the
-   slot tries the usual stream paths (IP Webcam's /video, Android IP Camera's
-   /video/mjpeg, ...), and without a scheme both http and https, keeping the first that
-   gives a picture; the status line shows the URL it settled on. If the stream drops it
-   starts over every 3 s. */
-const CAM_PATHS = ['/video', '/video/mjpeg', '/mjpeg', '/mjpegfeed', '/stream', '/video.mjpg'];
-function camCandidates(raw) {
-  let s = (raw || '').trim();
-  if (!s) return null;
-  const m = s.match(/^(\\d{1,3})[\\s.,]+(\\d{1,3})[\\s.,]+(\\d{1,3})[\\s.,]+(\\d{1,3})(?:[\\s:,]+(\\d{1,5}))?(\\/\\S*)?$/);
-  if (m) s = `${m[1]}.${m[2]}.${m[3]}.${m[4]}:${m[5] || 8080}${m[6] || ''}`;
-  const schemes = /^https?:\\/\\//i.test(s) ? [''] : ['http://', 'https://'];
-  const out = [];
-  for (const sc of schemes) {
-    let u;
-    try { u = new URL(sc + s); } catch (e) { return null; }
-    if (u.pathname !== '/' || u.search) out.push(u.href);
-    else for (const p of CAM_PATHS) out.push(u.origin + p);
-  }
-  return out;
-}
+/* Cameras: phones push WebRTC to the daemon (phone_cam, port 8443). Slot 1 is
+   the annotated detector stream (/apriltag/stream.mjpg) from camera 1, so
+   picture and detector always match. Slot 2 is an optional second phone with
+   its own detector and annotated stream (/cam2/stream.mjpg); detection runs
+   only while someone watches. The status line shows the daemon-measured frame
+   age -- the real lag, not a browser-side probe. If a stream drops it starts
+   over every 3 s. */
 function makeCamera(card) {
   const n = card.dataset.cam, key = 'ellama.camera.' + n;
   const q = c => card.querySelector(c);
-  const input = q('.camaddr'), btn = q('.camconnect'), img = q('.camimg'),
-        empty = q('.camempty'), status = q('.camstatus');
-  let gen = 0, on = false, url = '';
-  const save = () => { try { localStorage.setItem(key, JSON.stringify({url: input.value, on})); }
+  const btn = q('.camconnect'), img = q('.camimg'),
+        empty = q('.camempty'), status = q('.camstatus'), phone = q('.camphone');
+  const streamUrl = n === '2' ? '/cam2/stream.mjpg' : '/apriltag/stream.mjpg';
+  const stateUrl = n === '2' ? '/cam2/state' : '/apriltag/state';
+  let gen = 0, on = false;
+  const save = () => { try { localStorage.setItem(key, JSON.stringify({on})); }
                        catch (e) {} };
   const show = (pic, msg) => { img.hidden = !pic; empty.hidden = pic;
                                if (msg !== undefined) empty.textContent = msg; };
-  /* Latency: the browser can't timestamp MJPEG frames, so every 2 s it times a fetch of a
-     fresh snapshot from the same camera. That request queues in the phone's uplink behind
-     the stream, so it grows with the same backlog that makes the picture lag. no-cors gives
-     an opaque response but the timing is real; a 404 (no /shot.jpg) still times the trip. */
-  let lats = [], probing = false;
-  async function probe(g) {
-    if (probing || !on || g !== gen || img.hidden || !img.naturalWidth) return;
-    probing = true;
-    const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 5000);
-    const t0 = performance.now();
-    let ms;
-    try {
-      await fetch(new URL(url).origin + '/shot.jpg?t=' + Date.now(),
-                  {mode: 'no-cors', cache: 'no-store', signal: ctl.signal});
-      ms = performance.now() - t0;
-    } catch (e) { ms = ctl.signal.aborted ? Infinity : null; }
-    clearTimeout(t); probing = false;
-    if (g !== gen || ms === null) return;
-    lats.push(ms); if (lats.length > 5) lats.shift();
-  }
-  function latHtml() {
-    if (!lats.length) return '';
-    const s = [...lats].sort((a, b) => a - b), m = s[s.length >> 1];
-    const cls = m < 150 ? 'ok' : m < 500 ? 'warn' : 'bad';
-    return ` · <span class="lat ${cls}">${m === Infinity ? '>5 s' : Math.round(m) + ' ms'}</span>`;
-  }
   function stop() {
-    gen++; on = false; lats = [];
+    gen++; on = false;
     img.onload = img.onerror = null;
     img.removeAttribute('src');                 // closes the MJPEG connection
-    btn.textContent = 'Connect'; btn.classList.remove('on');
-    show(false, "Enter the camera's address (like 192.168.0.33:8080) and press Connect.");
-    status.textContent = '';
+    btn.textContent = 'Show'; btn.classList.remove('on');
+    show(false, 'Press Show to display the daemon stream.');
   }
-  let cands = [];
-  function open(g, i) {
+  function open(g) {
     if (g !== gen) return;
-    url = cands[i];
     img.onload = () => { if (g === gen) show(true); };
     img.onerror = () => {
       if (g !== gen) return;
       img.removeAttribute('src');
-      if (i + 1 < cands.length) { open(g, i + 1); return; }   // next path / scheme
-      const https = cands.find(c => c.startsWith('https:'));
-      const tried = cands.length > 1 ? `${cands.length} stream paths at ${new URL(cands[0]).host}`
-                                     : cands[0];
-      if (https) {
-        // A self-signed camera (e.g. Android IP Camera) fails silently until this
-        // browser has accepted its certificate once; say how, with a link to do it.
-        const msg = document.createElement('span');
-        msg.append(`No stream (tried ${tried}). If this camera uses https with a self-signed certificate, `,
-          Object.assign(document.createElement('a'), {href: new URL(https).origin + '/',
-            target: '_blank', rel: 'noopener', textContent: 'open it in a new tab'}),
-          ' and accept the warning once, then come back. Retrying every 3 s…');
-        show(false); empty.replaceChildren(msg);
-      } else {
-        show(false, `No stream (tried ${tried}). Retrying every 3 s…`);
-      }
-      status.textContent = 'no stream; retrying every 3 s';
-      setTimeout(() => open(g, 0), 3000);
+      show(false, 'No stream yet (is the phone streaming?). Retrying every 3 s…');
+      setTimeout(() => open(g), 3000);
     };
-    status.textContent = `trying ${url}…`;
-    img.src = url;
+    img.src = streamUrl + '?t=' + Date.now();
   }
   function start() {
-    const c = camCandidates(input.value);
-    if (!c) { status.textContent = 'Enter an address like 192.168.0.33:8080'; return; }
     stop();
-    on = true; cands = c;
-    btn.textContent = 'Disconnect'; btn.classList.add('on');
-    show(false, `Connecting to ${new URL(c[0]).host}…`);
+    on = true;
+    btn.textContent = 'Hide'; btn.classList.add('on');
+    show(false, 'Connecting to the daemon stream…');
     save();
-    open(gen, 0);
+    open(gen);
   }
   btn.onclick = () => { if (on) { stop(); save(); } else start(); };
-  input.addEventListener('keydown', e => { if (e.key === 'Enter') start(); });
-  setInterval(() => {
-    if (on && img.naturalWidth && !img.hidden) {
-      status.textContent = `${url} · ${img.naturalWidth}×${img.naturalHeight}`;
-      status.insertAdjacentHTML('beforeend', latHtml());
-    }
-  }, 1000);
-  setInterval(() => probe(gen), 2000);
+  async function poll() {
+    try {
+      const [cam, tag] = await Promise.all([
+        fetch('/cam/state', {cache: 'no-store'}).then(r => r.json()),
+        fetch(stateUrl, {cache: 'no-store'}).then(r => r.json()),
+      ]);
+      const slot = (cam.cams && cam.cams[n]) || {};
+      const purl = slot.phone_url || (n === '2' ? '' : cam.phone_url || cam.url || '');
+      if (phone) {
+        phone.innerHTML = '';
+        if (purl) {
+          phone.append(n === '2' ? 'On a second phone open ' : 'On the phone open ',
+            Object.assign(document.createElement('a'), {href: purl, target: '_blank',
+              rel: 'noopener', textContent: purl}),
+            ' (accept the cert warning once), tap Start camera.');
+        }
+      }
+      const age = tag.frame_age_s;
+      const src = tag.source ? 'via ' + tag.source
+        : ((n === '2' ? slot.has_frame : cam.has_frame) ? 'via webrtc' : 'no frame');
+      const extra = tag.note || cam.note || '';
+      const size = (on && img.naturalWidth && !img.hidden)
+        ? ` · ${img.naturalWidth}×${img.naturalHeight}` : '';
+      const ageTxt = (age === null || age === undefined) ? 'no frame yet' : age + ' s old';
+      status.textContent = `${src} · frame ${ageTxt}${size} · ${extra}`;
+    } catch (e) { status.textContent = 'daemon not answering'; }
+  }
+  setInterval(poll, 1000); poll();
   try {
     const s = JSON.parse(localStorage.getItem(key) || 'null');
-    if (s && s.url) { input.value = s.url; if (s.on) start(); }
+    if (s && s.on) start();
   } catch (e) {}
 }
 document.querySelectorAll('.camcard').forEach(makeCamera);

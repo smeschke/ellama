@@ -358,6 +358,11 @@ def main(argv=None):
         if os.environ.get("ELLAMA_DRIVE_LEASE", "").lower() not in ("optional", "off", "0",
                                                                     "false", "no"):
             LEASE.required = True
+        try:  # WebRTC phone receiver (port 8443); never blocks daemon start.
+            import phone_cam
+            phone_cam.ensure_started()
+        except Exception as e:
+            print("phone camera not started: %s" % e)
         mcp.run(transport="streamable-http", host=args.host, port=args.port)
     else:
         mcp.run()

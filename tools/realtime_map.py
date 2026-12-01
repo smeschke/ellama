@@ -210,13 +210,14 @@ class OccupancyGrid:
 
 
 def fetch_camera_frame(url, timeout=5.0):
-    """Grab one JPEG from an MJPEG/snapshot URL. Returns bytes or None."""
-    if not url:
-        return None
-    cands = [url]
-    base = url.rstrip("/")
-    if not os.path.splitext(base)[1]:
-        cands += [base + "/shot.jpg", base + "/photo.jpg", base + "/video/mjpeg"]
+    """Grab one JPEG: daemon WebRTC frame first, then the MJPEG fallbacks."""
+    daemon = os.environ.get("ELLAMA_DAEMON", "http://127.0.0.1:8765").rstrip("/")
+    cands = [daemon + "/cam/frame.jpg", daemon + "/apriltag/frame.jpg"]
+    if url and url.strip().lower() not in ("webrtc", "auto", "daemon"):
+        cands.append(url)
+        base = url.rstrip("/")
+        if not os.path.splitext(base)[1]:
+            cands += [base + "/shot.jpg", base + "/photo.jpg", base + "/video/mjpeg"]
     last = None
     for u in cands:
         try:

@@ -93,7 +93,50 @@ def test_detects_continuously_then_hangs_up_when_idle():
 def test_no_camera_says_so():
     v = am.TagView()
     v.touch()
-    assert v.status()["note"] == "enter the camera address" and not v.status()["detecting"]
+    try:
+        assert v.status()["note"] == "enter the camera address", v.status()
+    finally:
+        v.stream.stop()
+
+
+def test_webrtc_frame_wins_over_mjpeg():
+    """Injected WebRTC frame is cached with source 'webrtc' (no phone needed)."""
+    old = am._webrtc_jpg
+    am._webrtc_jpg = lambda max_age_s=am.FRAME_STALE_S, cam=1: JPG
+    v = am.TagView()
+    try:
+        v.stream.ensure("")
+        for _ in range(100):
+            if v.stream.get() is not None:
+                break
+            time.sleep(0.05)
+        assert v.stream.get() == JPG, "WebRTC frame was not picked up"
+        assert v.stream.source == "webrtc", v.stream.source
+    finally:
+        am._webrtc_jpg = old
+        v.stream.stop()
+
+
+def test_second_view_reads_slot_two():
+    """VIEW2 caches slot-2 WebRTC frames, never slot 1 or MJPEG."""
+    seen = []
+    old = am._webrtc_jpg
+    am._webrtc_jpg = lambda max_age_s=am.FRAME_STALE_S, cam=1: JPG if cam == 2 else None
+    v = am.TagView(cam=2)
+    try:
+        seen.append(v.stream.cam)
+        v.stream.ensure("127.0.0.1:9")  # nothing there; webrtc must win, mjpeg never connects
+        for _ in range(100):
+            if v.stream.get() is not None:
+                break
+            time.sleep(0.05)
+        assert v.stream.get() == JPG, "slot-2 WebRTC frame was not picked up"
+        assert v.stream.source == "webrtc", v.stream.source
+        assert "second phone" in v.status()["note"] or "live via webrtc" in v.status()["note"], v.status()
+    finally:
+        am._webrtc_jpg = old
+        v.stream.stop()
+    assert seen == [2]
 
 
 if __name__ == "__main__":

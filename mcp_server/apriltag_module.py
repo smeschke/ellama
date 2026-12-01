@@ -10,10 +10,15 @@ page. Detection is tools/find_tags.py (the official AprilRobotics library).
   MCP tool  apriltags_in_view() returns the same list, so an agent can look
             without opening the page.
 
-One persistent MJPEG connection to the camera (StreamCache, below). A worker
-thread detects on every new frame and the page shows the result as a live MJPEG
-stream (/apriltag/stream.mjpg), so picture and outlines always match. Nobody
-watching for IDLE_S: the worker stops and the camera connection is closed.
+Phone-camera source (StreamCache, below): the WebRTC receiver from
+phone_cam.py (a port of ~/phone_server.py) is the primary feed -- the phone
+pushes 640x480@20 and only the newest frame is kept, so no backlog builds up.
+When no WebRTC frame is fresh, StreamCache falls back to one persistent MJPEG
+connection to the camera address, so old IP-webcam phones and the MJPEG
+hardware tests keep working. A worker thread detects on every new frame and
+the page shows the result as a live MJPEG stream (/apriltag/stream.mjpg), so
+picture and outlines always match. Nobody watching for IDLE_S: the worker
+stops and the camera connection is closed.
 """
 
 import re
@@ -48,32 +53,67 @@ def stream_url(url):
     return base + "/video/mjpeg"
 
 
-class StreamCache:
-    """One persistent MJPEG connection; consumers read the latest frame.
+def _webrtc_jpg(max_age_s=FRAME_STALE_S, cam=1):
+    """Newest WebRTC phone frame as JPEG bytes, or None (no phone / no dep)."""
+    try:
+        import phone_cam
+    except ImportError:
+        return None
+    try:
+        return phone_cam.get_latest_jpg(max_age_s, cam=cam)
+    except Exception:
+        return None
 
-    The reader thread opens the stream once and keeps it open, replacing
-    the cached frame as complete JPEGs arrive. A second consumer never
-    opens a second connection, so the phone neither clicks nor throttles.
+
+def ensure_phone_cam():
+    """Best-effort start of the WebRTC receiver; never raises."""
+    try:
+        import phone_cam
+        return phone_cam.ensure_started()
+    except Exception:
+        return ""
+
+
+class StreamCache:
+    """Newest-frame cache: WebRTC (phone_cam) first, MJPEG fallback.
+
+    The reader thread polls the WebRTC receiver every ~20 ms and caches
+    whatever is fresh there. Only when no WebRTC frame is fresh does it hold
+    open one persistent MJPEG connection to the camera address, replacing the
+    cached frame as complete JPEGs arrive. A second consumer never opens a
+    second connection, so the phone neither clicks nor throttles.
     """
 
-    def __init__(self):
+    def __init__(self, cam=1):
         self.lock = threading.Lock()
+        self.cam = cam  # WebRTC slot this cache reads; MJPEG fallback is cam 1 only
         self.url = ""
         self.jpg = None
         self.t = 0.0
+        self.source = ""  # "webrtc", "mjpeg", or ""
         self.gen = 0  # bumped to retire the reader thread
         self.thread = None
 
     def ensure(self, url):
+        ensure_phone_cam()
         url = stream_url(url)
         with self.lock:
             if url and url == self.url and self.thread and self.thread.is_alive():
                 return url
             if not url:
-                return ""
+                # No address, but the phone may still push over WebRTC.
+                if self.thread and self.thread.is_alive():
+                    return "webrtc"
+                self.gen += 1
+                gen = self.gen
+                self.thread = threading.Thread(target=self._read, args=(gen,),
+                                               daemon=True)
+                self.thread.start()
+                return "webrtc"
             self.gen += 1
             self.url = url
             self.jpg = None
+            self.source = ""
             self.t = 0.0
             gen = self.gen
             self.thread = threading.Thread(target=self._read, args=(gen,),
@@ -85,37 +125,83 @@ class StreamCache:
         import time as _t
         with self.lock:
             url = self.url
+        mjpeg = None
+        buf = bytearray()
         while True:
-            try:
-                req = urllib.request.Request(
-                    url, headers={"User-Agent": "ellama-tag/1.0"})
-                with urllib.request.urlopen(req, timeout=10) as r:
-                    buf = bytearray()
-                    while True:
-                        with self.lock:
-                            if gen != self.gen:
-                                return  # superseded or stopped
-                        chunk = r.read1(65536)  # whatever has arrived; read() waits to fill
-                        if not chunk:
-                            break  # server closed; reconnect below
-                        buf += chunk
-                        if len(buf) > 2_000_000:
-                            buf = buf[-500_000:]
-                        # Newest complete JPEG only: taking the oldest one per read
-                        # let a backlog build up (seconds of lag) whenever several
-                        # frames arrived in one read. Older frames are dropped.
-                        eoi = buf.rfind(b"\xff\xd9")
-                        soi = buf.rfind(b"\xff\xd8\xff", 0, eoi) if eoi > 0 else -1
-                        if soi >= 0:
-                            with self.lock:
-                                self.jpg = bytes(buf[soi:eoi + 2])
-                                self.t = _t.monotonic()
-                            buf = buf[eoi + 2:]
-            except Exception:
+            with self.lock:
+                if gen != self.gen:
+                    try:
+                        if mjpeg is not None:
+                            mjpeg.close()
+                    except Exception:
+                        pass
+                    return  # superseded or stopped
+                url = self.url
+            # 1. WebRTC first: newest frame only, so no lag builds up.
+            wjpg = _webrtc_jpg(cam=self.cam)
+            if wjpg is not None:
                 with self.lock:
                     if gen != self.gen:
                         return
-                _t.sleep(2.0)  # back off, then reconnect
+                    self.jpg = wjpg
+                    self.t = _t.monotonic()
+                    self.source = "webrtc"
+                if mjpeg is not None:
+                    try:
+                        mjpeg.close()
+                    except Exception:
+                        pass
+                    mjpeg, buf = None, bytearray()
+                _t.sleep(0.02)
+                continue
+            # 2. No WebRTC frame: MJPEG fallback (old phones, hardware tests).
+            if not url:
+                _t.sleep(0.2)
+                continue
+            try:
+                if mjpeg is None:
+                    req = urllib.request.Request(
+                        url, headers={"User-Agent": "ellama-tag/1.0"})
+                    mjpeg = urllib.request.urlopen(req, timeout=2)
+                    buf = bytearray()
+                chunk = mjpeg.read1(65536)  # whatever has arrived; read() waits to fill
+                if not chunk:
+                    try:
+                        mjpeg.close()
+                    except Exception:
+                        pass
+                    mjpeg = None  # server closed; reconnect below
+                    continue
+                buf += chunk
+                if len(buf) > 2_000_000:
+                    buf = buf[-500_000:]
+                # Newest complete JPEG only: taking the oldest one per read
+                # let a backlog build up (seconds of lag) whenever several
+                # frames arrived in one read. Older frames are dropped.
+                eoi = buf.rfind(b"\xff\xd9")
+                soi = buf.rfind(b"\xff\xd8\xff", 0, eoi) if eoi > 0 else -1
+                if soi >= 0:
+                    with self.lock:
+                        self.jpg = bytes(buf[soi:eoi + 2])
+                        self.t = _t.monotonic()
+                        self.source = "mjpeg"
+                    buf = buf[eoi + 2:]
+            except Exception:
+                with self.lock:
+                    if gen != self.gen:
+                        try:
+                            if mjpeg is not None:
+                                mjpeg.close()
+                        except Exception:
+                            pass
+                        return
+                try:
+                    if mjpeg is not None:
+                        mjpeg.close()
+                except Exception:
+                    pass
+                mjpeg = None
+                _t.sleep(0.5)  # back off, then reconnect (short so WebRTC wins fast)
 
     def stop(self):
         """Retire the reader thread and drop the connection."""
@@ -123,6 +209,7 @@ class StreamCache:
             self.gen += 1
             self.url = ""
             self.jpg = None
+            self.source = ""
 
     def get(self, max_age_s=FRAME_STALE_S):
         with self.lock:
@@ -176,10 +263,11 @@ class TagView:
     result (tags + outlined JPEG). Anything that wants tags calls touch(); after
     IDLE_S without a touch the worker exits and the camera connection is closed."""
 
-    def __init__(self):
+    def __init__(self, cam=1):
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
-        self.stream = StreamCache()
+        self.cam = cam  # WebRTC slot this view detects on
+        self.stream = StreamCache(cam=cam)
         self.address = ""
         self.family = DEFAULT_FAMILY
         self.result = None      # {"tags", "jpg", "t", "seq"} for the newest frame
@@ -202,8 +290,6 @@ class TagView:
         """Someone wants tags: keep (or start) the camera and the detector."""
         with self.lock:
             self.last_touch = time.monotonic()
-            if not self.address:
-                return
             self.stream.ensure(normalize_address(self.address))
             if self.worker is None or not self.worker.is_alive():
                 self.worker = threading.Thread(target=self._run, name="apriltag-detect",
@@ -258,14 +344,25 @@ class TagView:
         with self.lock:
             res, age = self.result, self.stream.age()
             out = {"address": self.address, "stream_url": self.stream.url,
+                   "source": self.stream.source,
                    "family": self.family, "error": self.error,
                    "detecting": self.worker is not None and self.worker.is_alive(),
                    "frame_age_s": None if age is None else round(age, 1)}
-        if not self.address:
+        try:
+            import phone_cam
+            out["phone_url"] = phone_cam.phone_url(self.cam)
+        except Exception:
+            out["phone_url"] = ""
+        if age is not None and age <= FRAME_MAX_AGE_S:
+            out["note"] = "live via %s" % (out["source"] or "camera")
+        elif not self.address and out["source"] != "webrtc":
             out["note"] = "enter the camera address"
-        elif age is None or age > FRAME_MAX_AGE_S:
-            out["note"] = "no picture from %s (connecting, or wrong address?)" % (
-                out["stream_url"] or normalize_address(self.address))
+        elif self.cam == 2:
+            out["note"] = "no picture yet: on a second phone open %s, tap Start camera" % (
+                out.get("phone_url") or "the camera-2 URL on the dashboard")
+        else:
+            out["note"] = "no picture yet: on the phone open %s, tap Start camera" % (
+                out.get("phone_url") or "the phone URL on the dashboard")
         out["tags"] = [] if res is None else [
             {"id": int(i), "center_px": [round(float(x)), round(float(y))]}
             for i, (x, y), _ in res["tags"]]
@@ -273,13 +370,17 @@ class TagView:
         return out
 
 
-VIEW = TagView()
+VIEW = TagView(1)    # camera 1: detector feed for tag turn, plan, MCP tool
+VIEW2 = TagView(2)  # camera 2: second phone, detected only while someone watches
 
 
 def apriltags_in_view(camera_address: str = "", family: str = "") -> dict:
     """Read-only: the AprilTags the camera sees right now (ids and pixel centres). Never
-    drives. camera_address like '192.168.0.52:4444'; blank reuses the one already set
-    (on the /apriltag page or a previous call). family defaults to tag36h11."""
+    drives. Primary feed is the WebRTC phone (phone_cam, port 8443 -- open the
+    phone URL from /cam/state and tap Start camera); camera_address is the
+    legacy MJPEG fallback (like '192.168.0.52:4444', blank reuses the one
+    already set on the /apriltag page or a previous call). family defaults to
+    tag36h11."""
     with VIEW.lock:
         after = VIEW.seq
     VIEW.use(camera_address or None, family or None)
@@ -350,6 +451,61 @@ def register(mcp, ctx):
         if res is None or res["jpg"] is None:
             return JSONResponse({"error": "no frame yet"}, status_code=503)
         return Response(res["jpg"], media_type="image/jpeg",
+                        headers={"cache-control": "no-store"})
+
+    @mcp.custom_route("/cam2/state", methods=["GET"], include_in_schema=False)
+    async def cam2_state(request: Request):
+        VIEW2.touch()
+        return JSONResponse(VIEW2.status())
+
+    @mcp.custom_route("/cam2/stream.mjpg", methods=["GET"], include_in_schema=False)
+    async def cam2_stream(request: Request):
+        """Camera 2's outlined frames as a live MJPEG stream, like /apriltag/stream.mjpg."""
+        import anyio
+        VIEW2.touch()
+
+        async def parts():
+            seq = 0
+            while not SHUTTING_DOWN.is_set() and not await request.is_disconnected():
+                VIEW2.touch()
+                res = await anyio.to_thread.run_sync(VIEW2.wait_new, seq, 1.0)
+                if res is None or res["jpg"] is None:
+                    continue
+                seq = res["seq"]
+                yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
+                       % len(res["jpg"]) + res["jpg"] + b"\r\n")
+
+        return StreamingResponse(parts(), media_type="multipart/x-mixed-replace; boundary=frame",
+                                 headers={"cache-control": "no-store"})
+
+    @mcp.custom_route("/cam/state", methods=["GET"], include_in_schema=False)
+    async def cam_state(request: Request):
+        """WebRTC phone receiver state: the https URL the phone opens + lag."""
+        try:
+            import phone_cam
+            phone_cam.ensure_started()
+            st = phone_cam.status()
+        except Exception as e:
+            return JSONResponse({"running": False, "error": repr(e)})
+        st["note"] = ("tap Start camera on the phone" if not st.get("has_frame")
+                      else "live (%ss old)" % st.get("frame_age_s"))
+        return JSONResponse(st)
+
+    @mcp.custom_route("/cam/frame.jpg", methods=["GET"], include_in_schema=False)
+    async def cam_frame(request: Request):
+        """Raw (unannotated) newest WebRTC frame; ?cam=2 for the second phone."""
+        try:
+            cam = int(request.query_params.get("cam", "1"))
+        except ValueError:
+            cam = 1
+        try:
+            import phone_cam
+            jpg = phone_cam.get_latest_jpg(cam=cam)
+        except Exception as e:
+            return JSONResponse({"error": repr(e)}, status_code=503)
+        if jpg is None:
+            return JSONResponse({"error": "no frame yet"}, status_code=503)
+        return Response(jpg, media_type="image/jpeg",
                         headers={"cache-control": "no-store"})
 
 

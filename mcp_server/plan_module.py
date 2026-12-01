@@ -363,7 +363,10 @@ class Plan:
                 setattr(self, k, v)
 
     def ping(self, who, cam=None):
-        self.view.use(cam or None)
+        if cam:  # legacy MJPEG address; WebRTC needs none, the daemon owns the phones
+            self.view.use(cam)
+        else:
+            self.view.touch()
         self.page.ping(who or "plan page")
 
     def watchdog(self):
@@ -402,8 +405,10 @@ class Plan:
             return 409, {"ok": False, "error": "operator stop is latched: Resume on the operator page"}
         rec = None
         if record or video:
-            if video and not self.view.status().get("address"):
-                return 409, {"ok": False, "error": "enter the camera address to record video"}
+            st = self.view.status()
+            if video and not st.get("address") and st.get("frame_age_s") is None:
+                return 409, {"ok": False, "error": "no camera picture yet: start the WebRTC "
+                             "phone (see the operator page), or enter the camera address"}
             try:
                 rec = RunRecording(self.ctx.link, self.view, bool(video))
             except Exception as e:
@@ -781,9 +786,9 @@ li.running{background:#24364d}li.done .r{color:#7fd08a}li.failed .r,li.failed .t
 .fields label{margin-right:10px;white-space:nowrap}
 pre{white-space:pre-wrap;color:#c8c8c8;max-height:14em;overflow:auto}</style></head><body>
 <h1>Plan: stack commands, then run them top to bottom</h1>
-<p>Camera: <input id=cam size=22 placeholder="192.168.0.52:4444"> <span id=lease>checking the drive lease&hellip;</span></p>
+<p><span id=caminfo class=muted>camera: the shared detector feed (start the phone from the operator page)</span> <span id=lease>checking the drive lease&hellip;</span></p>
 <div class=cols>
- <div class=view><img id=f alt="camera (set the address above)"><div class=mid></div>
+ <div class=view><img id=f alt="shared detector feed"><div class=mid></div>
   <p id=b class=muted>&nbsp;</p></div>
  <div class=panel>
   <h2>Drawn plans</h2>
@@ -843,9 +848,6 @@ const HINT = {
 };
 let plan = [];
 try { plan = JSON.parse(localStorage.getItem('ellama.plan') || '[]') || []; } catch (e) { plan = []; }
-try { const c = localStorage.getItem('ellama.apriltag.cam'); if (c) $('cam').value = c; } catch (e) {}
-$('cam').addEventListener('change', () => {
-  try { localStorage.setItem('ellama.apriltag.cam', $('cam').value); } catch (e) {} });
 const save = () => { try { localStorage.setItem('ellama.plan', JSON.stringify(plan)); } catch (e) {} };
 try { const r = JSON.parse(localStorage.getItem('ellama.plan.repeat') || 'null');
       if (r) { $('laps').value = r.laps; $('forever').checked = !!r.forever; } } catch (e) {}
@@ -1005,11 +1007,10 @@ $('editdraw').onclick = () => openDrawer($('drawings').value);
 $('newdraw').onclick = () => openDrawer(null);
 refreshDrawings(); setInterval(refreshDrawings, 4000);
 
-let streaming = '', running = false;
+let streaming = false, running = false;
 async function tick() {
-  const cam = $('cam').value.trim();
   try {
-    const r = await fetch('/plan/state?cam=' + encodeURIComponent(cam), {cache: 'no-store'});
+    const r = await fetch('/plan/state', {cache: 'no-store'});
     const s = await r.json();
     if (s.ref) REF = s.ref;
     $('lease').textContent = s.holding_lease ? 'This page holds the drive lease.'
@@ -1032,11 +1033,11 @@ async function tick() {
     const v = s.vision || {};
     const tags = v.tags || [];
     $('b').textContent = v.note || (tags.length ? 'in view: ' + tags.map(t => 'tag ' + t.id).join(', ') : 'no tags in view');
-    if (cam && streaming !== cam) { streaming = cam; $('f').src = '/apriltag/stream.mjpg?t=' + Date.now(); }
+    if (!streaming) { streaming = true; $('f').src = '/apriltag/stream.mjpg?t=' + Date.now(); }
   } catch (e) { $('s').textContent = 'daemon not answering'; }
 }
 $('run').addEventListener('click', () => { lastRun = plan.map(() => ({state: 'pending', result: ''})); renderPlan(); });
-$('f').addEventListener('error', () => { streaming = ''; });
+$('f').addEventListener('error', () => { streaming = false; });
 renderFields(); renderPlan(); check();
 setInterval(tick, 500); tick();
 </script></body></html>"""
