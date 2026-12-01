@@ -4,10 +4,11 @@
 Registered by register(mcp, ctx) from robot_server. Page: GET /plan on the daemon,
 linked from the operator page's Modules card.
 
-Commands (each forward/back/turn/find/toward step has its own PWM):
+Commands (each vision/closed-loop step has its own PWM; pwm is raw wheels):
   forward N in, back N in     drive_distance (encoders)
   turn left|right N deg       turn_degrees (IMU)
   arc left|right N deg R in   drive_arc (IMU degrees, encoder path), forward or reverse
+  pwm L R for S s             jog (timed left/right wheel PWMs, open loop: no encoders, no IMU)
   aim TAG                     spin onto the tag (vision_drive.center, as on the tag turn page)
   find TAG [left|right]       turn in steps until the tag shows (up to 360 deg), then aim
   toward TAG                  arc toward the tag, never spinning, until it fills W% of the
@@ -150,6 +151,12 @@ def check_step(step):
         if length > MAX_ARC_IN:
             raise ValueError("arc is %.0f in long, over the %g in one arc can drive: split it"
                              % (length, MAX_ARC_IN))
+    elif cmd == "pwm":
+        out["left_pwm"] = _num(step, "left_pwm", -125, 125, kind=int)
+        out["right_pwm"] = _num(step, "right_pwm", -125, 125, kind=int)
+        if out["left_pwm"] == 0 and out["right_pwm"] == 0:
+            raise ValueError("both wheels at 0 would not move")
+        out["seconds"] = _num(step, "seconds", 0.1, 30)
     elif cmd == "aim":
         out["tag"] = _tag(step)
     elif cmd == "find":
@@ -219,6 +226,8 @@ def describe(s):
         return "arc %s%s %g deg, radius %g in (pwm %d)" % (
             "back " if s["travel"] == "reverse" else "", s["direction"], s["degrees"],
             s["radius_in"], s["pwm"])
+    if c == "pwm":
+        return "pwm %d/%d for %g s" % (s["left_pwm"], s["right_pwm"], s["seconds"])
     if c == "aim":
         return "aim at %s" % tag
     if c == "find":
@@ -550,6 +559,12 @@ class Plan:
             if not r.get("ok"):
                 return False, "refused: %s" % (r.get("error") or r.get("abort_reason") or "timeout")
             return True, "turned %s deg on the arc" % (abs(got) if isinstance(got, (int, float)) else got)
+        if c == "pwm":
+            r = ctx.jog(s["left_pwm"], s["right_pwm"], s["seconds"], True, lease=lease)
+            if not r.get("ok"):
+                return False, "refused: %s" % (r.get("error") or "timeout")
+            return True, "drove pwm %d/%d for %g s" % (s["left_pwm"], s["right_pwm"],
+                                                      s["seconds"])
         if c == "aim":
             return vd.center(drv, s["tag"])
         if c == "find":
@@ -799,7 +814,7 @@ pre{white-space:pre-wrap;color:#c8c8c8;max-height:14em;overflow:auto}</style></h
   <h2>Add a step</h2>
   <p><select id=cmd>
     <option value=forward>forward</option><option value=back>back</option>
-    <option value=turn>turn</option><option value=arc>arc</option><option value=aim>aim at tag</option>
+    <option value=turn>turn</option><option value=arc>arc</option><option value=pwm>pwm (timed wheels)</option><option value=aim>aim at tag</option>
     <option value=find>find tag</option><option value=toward>drive toward tag</option>
     <option value=wait>wait</option></select>
    <span id=fields class=fields></span> <button id=add>Add</button></p>
@@ -829,6 +844,8 @@ const SPEC = {
   turn:    [['direction', '', 'right', 'dir'], ['degrees', 'degrees', 90, 'num'], ['pwm', 'pwm', 60, 'num']],
   arc:     [['direction', '', 'left', 'dir'], ['degrees', 'degrees', 90, 'num'],
             ['radius_in', 'radius in', 24, 'num'], ['travel', '', 'forward', 'travel'], ['pwm', 'pwm', 60, 'num']],
+  pwm:     [['left_pwm', 'left pwm', 50, 'num'], ['right_pwm', 'right pwm', 120, 'num'],
+            ['seconds', 'seconds', 2, 'num']],
   aim:     [['tag', 'tag id (blank = biggest)', '', 'tag']],
   find:    [['tag', 'tag id', '', 'tag'], ['direction', 'turning', 'right', 'dir'], ['pwm', 'pwm', 60, 'num']],
   toward:  [['tag', 'tag id', '', 'tag'], ['width_pct', 'stop at frame width %', 29, 'num'],
@@ -841,6 +858,7 @@ const HINT = {
   back: 'Backs up straight by the wheel encoders.',
   turn: 'Turns in place by the IMU.',
   arc: 'Drives a curve of that radius (to the robot centre) until the IMU says it turned that far. Reverse backs along it: nothing senses behind the robot. At most 160 in of path per arc.',
+  pwm: 'Drives the wheels at exactly these PWMs for this long (open loop: no encoders, no IMU). Positive is forward; split values curve, e.g. 50/120. Below ~45 a wheel may not turn. Stop cuts it short.',
   aim: 'Spins onto the tag (same as the tag turn page). Fails if it is not in view.',
   find: 'Looks; if the tag is not in view, turns in steps (up to a full circle) until it is, then aims.',
   toward: 'Curves toward the tag without spinning, stopping when it fills that % of the frame width (and/or at the ToF distance).',
@@ -913,6 +931,7 @@ function text(s) {
     case 'turn': return 'turn ' + s.direction + ' ' + s.degrees + '° (pwm ' + s.pwm + ')';
     case 'arc': return 'arc ' + (s.travel === 'reverse' ? 'back ' : '') + s.direction + ' ' + s.degrees
       + '°, radius ' + s.radius_in + ' in (pwm ' + (s.pwm || PWM.arc) + ')' + (s.stop_after === false ? '  →' : '');
+    case 'pwm': return 'pwm ' + s.left_pwm + '/' + s.right_pwm + ' for ' + s.seconds + ' s';
     case 'aim': return 'aim at ' + tag;
     case 'find': return 'find ' + tag + ', turning ' + s.direction + ' (pwm ' + s.pwm + ')';
     case 'toward': {

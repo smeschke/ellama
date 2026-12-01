@@ -330,6 +330,10 @@ import tag_turn  # noqa: E402
 
 tag_turn.register(mcp, sys.modules[__name__])
 
+import tag_tour  # noqa: E402
+
+tag_tour.register(mcp, sys.modules[__name__])
+
 import plan_module  # noqa: E402
 
 plan_module.register(mcp, sys.modules[__name__])

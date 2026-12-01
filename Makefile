@@ -17,6 +17,7 @@ test: ## Run the hardware-free test suites (script-style runners)
 	$(PY) mcp_server/test_yaw_zupt.py
 	$(PY) mcp_server/test_apriltag_module.py
 	$(PY) mcp_server/test_tag_turn.py
+	$(PY) mcp_server/test_tag_tour.py
 	$(PY) mcp_server/test_plan_module.py
 	$(PY) tools/test_realtime_map.py
 

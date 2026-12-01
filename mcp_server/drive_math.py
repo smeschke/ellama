@@ -58,9 +58,13 @@ WHEEL_NAMES = ("left", "right")
 # keeps handing back the same number, so the loop would drive to its timeout chasing a
 # target it can never measure (encoder="left"/"right"), or to twice the distance asked
 # because the average of a moving wheel and a dead one rises at half rate
-# (encoder="both"). Real motion ticks fast -- ~587 ticks/in, so even 1 in/s is hundreds of
-# counts a second -- so anything that has not moved by now is not moving.
-ENCODER_FIRST_TICK_S = 0.6
+# (encoder="both"). Once the wheels are turning they tick fast -- ~587 ticks/in, so
+# even 1 in/s is hundreds of counts a second -- but getting them turning takes a
+# while: the motors ramp for on the order of a second on this robot, plus ESP-NOW and
+# serial lag, during which no tick is evidence of nothing. So the grace covers the
+# ramp, not just the tick rate. A one-wheel fault still trips fast through the
+# disagreement check below, which needs no timer at all.
+ENCODER_FIRST_TICK_S = 2.0
 
 # The timer above is the backstop, not the main check: a short move measured by an average
 # that includes a dead channel reaches its doubled target in a fraction of a second, so the

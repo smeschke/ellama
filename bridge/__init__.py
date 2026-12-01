@@ -339,6 +339,18 @@ def parse_line(raw):
 # streams, without masking a board that actually died.
 ENC_CHANNEL_STALE_S = 1.0
 
+# AS5600 standstill dither the PC should not mistake for travel. The raw 12-bit angle
+# jitters a count or two with the robot sitting still (worse with a magnet gap outside
+# the sweet spot -- the encoder board's USB status prints AGC/magnitude warnings for
+# exactly this), and at ~18k counts per wheel rev every one of those counts moves the
+# reported distance. EncoderState holds the reported position until the raw counts move
+# past this band, so sitting still reads as still instead of a slow random walk, and
+# per-packet speeds read ~0 instead of phantom ±0.2 in/s spikes in the recording.
+# Bounded: the reported position never lags the true one by more than this (about
+# 0.003 in), and only true motion slower than ~0.17 in/s -- nothing any move commands,
+# the slowest continuous drive is ~4 in/s -- folds into the band instead of adding up.
+ENC_JITTER_COUNTS = 2
+
 class EncoderState:
     """Per-wheel distance/speed since the last zero(), plus a differential-drive
     heading estimate from the wheel difference.
@@ -357,6 +369,7 @@ class EncoderState:
         self.last = [None, None]    # per-wheel counts at the previous sample
         self.last_ms = [None, None]  # per-wheel sender clocks; two boards don't share one
         self.last_seen = [None, None]  # wall time of the last real count per wheel
+        self.shown = [None, None]   # per-wheel counts after the jitter deadband below
         self.dist_l = self.dist_r = 0.0
         self.available = [False, False]   # [left, right] latched per wheel (see update)
 
@@ -378,7 +391,8 @@ class EncoderState:
 
     def zero(self):
         """Make the current position the origin for distance and heading."""
-        self.first = list(self.last)
+        self.first = [s if s is not None else l
+                      for s, l in zip(self.shown, self.last)]
         self.dist_l = self.dist_r = 0.0
 
     def update(self, left, right, ms, now=None):
@@ -407,11 +421,19 @@ class EncoderState:
             dt = None
             if self.last_ms[i] is not None and ms > self.last_ms[i]:
                 dt = (ms - self.last_ms[i]) / 1000.0
+            # Jitter deadband with hysteresis: standstill dither stays inside the
+            # band and the reported position holds; real motion steps straight past
+            # it. `last` below still tracks the raw counts, so a move starting
+            # mid-dither measures from the true position, never off by more than
+            # the band.
+            prev = self.shown[i]
+            if prev is None or abs(c - prev) > ENC_JITTER_COUNTS:
+                self.shown[i] = c
             if self.first[i] is None:
-                self.first[i] = c
-            dists[i] = (c - self.first[i]) * k
-            if dt is not None and self.last[i] is not None:
-                speeds[i] = (c - self.last[i]) * k / dt
+                self.first[i] = self.shown[i]
+            dists[i] = (self.shown[i] - self.first[i]) * k
+            if dt is not None and self.last[i] is not None and prev is not None:
+                speeds[i] = (self.shown[i] - prev) * k / dt
             self.last[i] = c
             self.last_ms[i] = ms
             self.last_seen[i] = now

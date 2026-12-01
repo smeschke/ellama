@@ -111,6 +111,31 @@ def test_single_dual_board_unchanged():
     assert enc.available == [False, True], enc.available
 
 
+def test_standstill_dither_reads_as_still():
+    # AS5600 angle dither of a count or two with the robot sitting still must not
+    # accumulate into distance or spike the per-packet speeds.
+    enc = fresh()
+    now, ms, base = 4000.0, 20000, 5000
+    enc.update(base, base, ms, now=now)
+    for n in range(100):
+        now += 0.02
+        ms += 20
+        dither = ((n * 7) % 5) - 2  # deterministic -2..+2 wander around base
+        sl, sr = enc.update(base + dither, base - dither, ms, now=now)
+        assert enc.dist_l == 0.0 and enc.dist_r == 0.0, (n, enc.dist_l, enc.dist_r)
+        if sl is not None:
+            assert sl == 0.0, (n, sl)
+        if sr is not None:
+            assert sr == 0.0, (n, sr)
+    # ...while real motion steps straight past the band and measures exact.
+    now += 0.02
+    ms += 20
+    enc.update(base + STEP, base + STEP, ms, now=now)
+    k = bridge.in_per_tick(dict(bridge.DEFAULT_CONFIG))
+    assert abs(enc.dist_l - STEP * k) < 1e-9, (enc.dist_l, STEP * k)
+    assert abs(enc.dist_r - STEP * k) < 1e-9
+
+
 def main():
     fns = [v for k, v in sorted(globals().items())
            if k.startswith("test_") and callable(v)]
